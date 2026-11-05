@@ -3,7 +3,12 @@ set -e
 
 # --- 1. 设置默认值 ---
 USER_NAME=${SSH_USER:-zv}
-USER_PWD=${SSH_PWD:-pwd123}
+USER_PWD=${SSH_PWD:-}
+
+# 启动任何服务前验证终端配置；这里只返回数字端口，不输出凭据。
+TTYD_PORTS=$(python3 /usr/local/bin/web-terminal.py ports)
+P1_PORT=${TTYD_PORTS%%:*}
+P2_PORT=${TTYD_PORTS#*:}
 
 echo "👤 当前用户: $USER_NAME"
 
@@ -24,8 +29,19 @@ if [ "$USER_NAME" != "root" ]; then
     [ -d "$TARGET_HOME" ] && chown -R "$USER_NAME":"$USER_NAME" "$TARGET_HOME"
 fi
 
-echo "root:$USER_PWD" | chpasswd
-[ "$USER_NAME" != "root" ] && echo "$USER_NAME:$USER_PWD" | chpasswd
+if [ -n "$USER_PWD" ]; then
+    printf 'root:%s\n' "$USER_PWD" | chpasswd
+    if [ "$USER_NAME" != "root" ]; then
+        printf '%s:%s\n' "$USER_NAME" "$USER_PWD" | chpasswd
+    fi
+else
+    # 同时覆盖持久化场景，避免未设密码时继续保留旧的账户密码。
+    passwd -l root >/dev/null
+    if [ "$USER_NAME" != "root" ]; then
+        passwd -l "$USER_NAME" >/dev/null
+    fi
+    echo "🔒 未设置 SSH_PWD，已锁定账户密码登录"
+fi
 echo "$USER_NAME ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/init-users
 ln -sf /usr/bin/supervisorctl /usr/local/bin/sctl
 
@@ -62,93 +78,11 @@ EOF
     chown "$USER_NAME":"$USER_NAME" "$TARGET_HOME/init_env.sh"
 fi
 
-# --- 4. TTYD 配置解析 ---
-# 格式: TTYD_P1=端口:用户名:密码 (端口默认7681，密码可省略)
-# 向后兼容: TTYD_P1 未设置时使用 TTYD/TTYD_PORT
-
-parse_ttyd() {
-    local var="$1"
-    local default_port="$2"
-    local result
-    
-    if [ -n "$(eval echo \${$var})" ]; then
-        # 有设置 TTYD_P1 或 TTYD_P2
-        local val=$(eval echo \${$var})
-        local port=$(echo "$val" | cut -d: -f1)
-        local user=$(echo "$val" | cut -d: -f2)
-        local pass=$(echo "$val" | cut -d: -f3)
-        
-        if [ -n "$port" ] && [ "$port" != "$val" ]; then
-            # 有端口格式: 端口:user:pass
-            result="PORT:$port"
-            [ -n "$user" ] && [ -n "$pass" ] && result="$result AUTH:-c $user:$pass"
-        elif [ -n "$port" ]; then
-            # 只有端口: 端口
-            result="PORT:$port"
-        else
-            result="PORT:$default_port"
-        fi
-    else
-        # 回退到旧变量
-        if [ "$var" = "TTYD_P1" ]; then
-            [ -n "$TTYD" ] && result="AUTH:-c $TTYD"
-            result="${result:-PORT:$default_port}"
-        else
-            result="PORT:$default_port"
-        fi
-    fi
-    echo "$result"
-}
-
-# 解析 TTYD_P1
-if [ -n "$TTYD_P1" ]; then
-    P1_PORT=$(echo "$TTYD_P1" | cut -d: -f1)
-    P1_USER=$(echo "$TTYD_P1" | cut -d: -f2)
-    P1_PASS=$(echo "$TTYD_P1" | cut -d: -f3)
-    # 如果只有端口没有密码
-    if [ -n "$P1_PORT" ] && [ "$P1_PORT" != "$TTYD_P1" ] && [ -z "$P1_USER" ]; then
-        P1_PORT=$(echo "$TTYD_P1" | cut -d: -f1)
-        P1_AUTH=""
-    elif [ -n "$P1_USER" ] && [ -n "$P1_PASS" ]; then
-        P1_AUTH="-c $P1_USER:$P1_PASS"
-    else
-        P1_AUTH=""
-    fi
-    # 检查端口是否为数字或空
-    if ! echo "$P1_PORT" | grep -qE '^[0-9]+$'; then
-        P1_PORT="7681"
-    fi
-else
-    # 向后兼容旧变量
-    P1_PORT=${TTYD_PORT:-7681}
-    if [ -n "$TTYD" ]; then
-        P1_AUTH="-c $TTYD"
-    else
-        P1_AUTH=""
-    fi
-fi
-
-# 解析 TTYD_P2
-if [ -n "$TTYD_P2" ]; then
-    P2_PORT=$(echo "$TTYD_P2" | cut -d: -f1)
-    P2_USER=$(echo "$TTYD_P2" | cut -d: -f2)
-    P2_PASS=$(echo "$TTYD_P2" | cut -d: -f3)
-    if [ -n "$P2_USER" ] && [ -n "$P2_PASS" ]; then
-        P2_AUTH="-c $P2_USER:$P2_PASS"
-    else
-        P2_AUTH=""
-    fi
-    if ! echo "$P2_PORT" | grep -qE '^[0-9]+$'; then
-        P2_PORT=""
-        P2_AUTH=""
-    fi
-else
-    P2_PORT=""
-    P2_AUTH=""
-fi
-
-# 生成指纹
-FINGERPRINT="USER:$USER_NAME|P1:$P1_PORT|P2:${P2_PORT:-none}|CF:${CF_TOKEN:-none}|KPAL:${KPAL:-none}|HYP2P:${HYP2P:-none}|RV:${HYP2P_RV:-public}|SBP2P:${SBP2P:-none}|ET:${ET:-none}|ETP:${ET_PEERS:-none}|ETM:${ET_MODE:-auto}|ETA:${ET_ARGS:-none}|PU:${PUNCH:-none}|ETAN:${ET_ANNOUNCE_IP:-1}|ETMP:${ET_MAPPED:-auto}|ETSN:${ET_SUBNET:-10.126.126}"
+# --- 4. 配置指纹 ---
+# 版本标记确保旧持久卷里的匿名 ttyd 配置在升级时自动迁移。
+# 密码只参与哈希，不再以明文插入 Supervisor 配置。
+TTYD_AUTH_HASH=$(printf '%s\000' "${TTYD_P1:-}" "${TTYD_P2:-}" "${TTYD:-}" "$USER_PWD" | sha256sum | cut -d ' ' -f1)
+FINGERPRINT="AUTH:v2:$TTYD_AUTH_HASH|USER:$USER_NAME|P1:$P1_PORT|P2:${P2_PORT:-none}|CF:${CF_TOKEN:-none}|KPAL:${KPAL:-none}|HYP2P:${HYP2P:-none}|RV:${HYP2P_RV:-public}|SBP2P:${SBP2P:-none}|ET:${ET:-none}|ETP:${ET_PEERS:-none}|ETM:${ET_MODE:-auto}|ETA:${ET_ARGS:-none}|PU:${PUNCH:-none}|ETAN:${ET_ANNOUNCE_IP:-1}|ETMP:${ET_MAPPED:-auto}|ETSN:${ET_SUBNET:-10.126.126}"
 
 # --- 5. 保活脚本生成 ---
 if [ -n "$KPAL" ]; then
@@ -252,15 +186,11 @@ if [ ! -f "$BOOT_CONF" ] || [ "$FINGERPRINT" != "$OLD_FINGERPRINT" ] || [ "$FORC
 	# 核心系统服务：直接拷贝
 	cp /usr/local/etc/fragments/sshd.conf "$SYS_CONF_DIR/"
 	
-	# ttyd 基础服务：拷贝并替换占位符
+	# 终端包装入口：读取环境变量，未设密码时仅提供配置提示页。
 	cp /usr/local/etc/fragments/ttyd.conf "$SYS_CONF_DIR/"
-	sed -i "s/{TTYD_P1_PORT}/$P1_PORT/g" "$SYS_CONF_DIR/ttyd.conf"
-	sed -i "s/{TTYD_P1_AUTH}/$P1_AUTH/g" "$SYS_CONF_DIR/ttyd.conf"
 
 	if [ -n "$P2_PORT" ]; then
 		cp /usr/local/etc/fragments/ttyd2.conf "$SYS_CONF_DIR/"
-		sed -i "s/{TTYD_P2_PORT}/$P2_PORT/g" "$SYS_CONF_DIR/ttyd2.conf"
-		sed -i "s/{TTYD_P2_AUTH}/$P2_AUTH/g" "$SYS_CONF_DIR/ttyd2.conf"
 	fi
 
 	if [ -n "$CF_TOKEN" ]; then

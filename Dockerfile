@@ -1,13 +1,10 @@
 FROM ubuntu:22.04
 
 # 1. 基础环境设置
-#    SSH_PWD 是镜像内置的默认口令。镜像公开, 故此值等同公开 ——
-#    sshd 的 22 端口在 CF 上不对外路由(只有 $PORT 走公网), 所以实际暴露面有限;
-#    但若给 22 配了 TCP Proxy, 就必须在部署时用环境变量覆盖掉它。
+#    不内置默认口令；未设置 SSH_PWD 时锁定账户密码登录。
 ENV DEBIAN_FRONTEND=noninteractive \
     TZ=Asia/Shanghai \
-    SSH_USER=zv \
-    SSH_PWD=pwd123
+    SSH_USER=zv
 
 # 2. 安装必要软件包
 #    python3 是 supervisor 的依赖, 本来就会被拉进来; 这里显式写出, 因为
@@ -66,6 +63,7 @@ COPY fragments /usr/local/etc/fragments
 
 # 拷贝动态处理逻辑的启动脚本
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY web-terminal.py /usr/local/bin/web-terminal.py
 RUN chmod +x /usr/local/bin/entrypoint.sh
 
 # 拷贝 UDP 打洞工具 (仅在设了 PUNCH 时才由 entrypoint 拉起, 平时不占资源)
